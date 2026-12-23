@@ -11,5 +11,5 @@ logs
 .env.production
 .env.development
 
-# Uploaded attachments (private user data)
-storage
+# Uploaded attachments (private user data) – root folder only, NOT src/services/storage
+/storage/
