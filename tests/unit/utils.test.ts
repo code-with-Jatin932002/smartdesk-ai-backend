@@ -72,3 +72,18 @@ describe('misc', () => {
     expect(slugify('  Acme IT — Support Ünit!! ')).toBe('acme-it-support-unit');
   });
 });
+
+describe('pgConnectionConfig (managed Postgres SSL)', () => {
+  it('leaves local URLs without sslmode untouched', async () => {
+    const { pgConnectionConfig } = await import('../../src/config/db-connection.js');
+    expect(pgConnectionConfig('postgresql://u:p@localhost:5433/db')).toEqual({ connectionString: 'postgresql://u:p@localhost:5433/db' });
+  });
+  it('moves sslmode=require out of the URL and verifies with a CA when provided', async () => {
+    const { pgConnectionConfig } = await import('../../src/config/db-connection.js');
+    const noCa = pgConnectionConfig('postgres://u:p@h.aivencloud.com:12345/defaultdb?sslmode=require');
+    expect(noCa.connectionString).toBe('postgres://u:p@h.aivencloud.com:12345/defaultdb');
+    expect(noCa.ssl).toEqual({ rejectUnauthorized: false });
+    const withCa = pgConnectionConfig('postgres://u:p@h:1/db?sslmode=require', '-----BEGIN CERTIFICATE-----\\nABC\\n-----END CERTIFICATE-----');
+    expect(withCa.ssl).toEqual({ ca: '-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----', rejectUnauthorized: true });
+  });
+});

@@ -1,11 +1,12 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../generated/prisma/client.js';
+import { pgConnectionConfig } from './db-connection.js';
 import { env } from './env.js';
 import { config } from './index.js';
 import { logger } from './logger.js';
 
 const adapter = new PrismaPg(
-  { connectionString: env.DATABASE_URL, max: config.db.poolMax },
+  { ...pgConnectionConfig(env.DATABASE_URL, env.DB_SSL_CA), max: config.db.poolMax },
   config.db.schema === 'public' ? undefined : { schema: config.db.schema },
 );
 

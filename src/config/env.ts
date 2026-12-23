@@ -33,6 +33,8 @@ const envSchema = z.object({
     .regex(/^[a-z_][a-z0-9_]*$/, 'DB_SCHEMA must be a simple lowercase identifier')
     .default('public'),
   DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
+  // PEM CA certificate of a managed Postgres (e.g. Aiven). Literal "\n" sequences are accepted for one-line env values.
+  DB_SSL_CA: z.string().optional(),
 
   // Redis (optional – enables a shared rate-limit store; readiness checks it when set)
   REDIS_URL: z.url().optional(),
