@@ -1,0 +1,15 @@
+node_modules
+dist
+coverage
+src/generated
+logs
+*.log
+
+# Secrets – never commit. (.env.example and .env.test contain no secrets.)
+.env
+.env.local
+.env.production
+.env.development
+
+# Uploaded attachments (private user data)
+storage

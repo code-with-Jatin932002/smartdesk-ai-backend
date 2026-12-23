@@ -1,0 +1,853 @@
+// SmartDesk AI – IT Service Desk AI Agent
+// Connection URL lives in prisma.config.ts (Prisma 7). Never hardcode credentials here.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────
+
+/// Platform-wide role, independent of any organization. Never assignable through the API.
+enum PlatformRole {
+  SUPER_ADMIN
+}
+
+/// Role inside one organization (tenant).
+enum MembershipRole {
+  IT_ADMIN
+  IT_SUPPORT_AGENT
+  EMPLOYEE
+}
+
+enum MembershipStatus {
+  ACTIVE
+  DEACTIVATED
+}
+
+enum UserTokenType {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+}
+
+// ─────────────────────────────────────────────
+// Tenancy
+// ─────────────────────────────────────────────
+
+/// A tenant. Every tenant-owned table carries organizationId.
+model Organization {
+  id             String   @id @default(uuid()) @db.Uuid
+  name           String   @db.VarChar(120)
+  slug           String   @unique @db.VarChar(80)
+  isActive       Boolean  @default(true)
+  /// SLA + AI configuration, validated by organizationSettingsSchema (Zod).
+  settings       Json     @default("{}")
+  /// Last issued ticket number (per-organization sequence, incremented atomically).
+  ticketSequence Int      @default(0)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(3)
+
+  memberships       Membership[]
+  sessions          Session[]
+  teams             Team[]
+  teamMembers       TeamMember[]
+  invitations       Invitation[]
+  auditLogs         AuditLog[]
+  tickets           Ticket[]
+  ticketComments    TicketComment[]
+  ticketAttachments TicketAttachment[]
+  ticketActivities  TicketActivity[]
+  kbCategories      KbCategory[]
+  kbArticles        KbArticle[]
+  kbChunks          KbChunk[]
+  conversations     Conversation[]
+  conversationMsgs  ConversationMessage[]
+  aiUsage           AiUsage[]
+  ticketAiInsights  TicketAiInsight[]
+  ticketEmbeddings  TicketEmbedding[]
+  notifications     Notification[]
+  slaEvents         SlaEvent[]
+
+  @@map("organizations")
+}
+
+/// Global identity. Access to an organization is granted only through Membership.
+model User {
+  id              String        @id @default(uuid()) @db.Uuid
+  email           String        @unique @db.VarChar(254) // always stored lowercased
+  passwordHash    String        @db.VarChar(255)
+  firstName       String        @db.VarChar(80)
+  lastName        String        @db.VarChar(80)
+  isActive        Boolean       @default(true)
+  platformRole    PlatformRole?
+  emailVerifiedAt DateTime?     @db.Timestamptz(3)
+  lastLoginAt     DateTime?     @db.Timestamptz(3)
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(3)
+
+  memberships      Membership[]
+  sessions         Session[]
+  tokens           UserToken[]
+  invitationsSent  Invitation[]      @relation("InvitedBy")
+  auditLogs        AuditLog[]
+  platformSettings PlatformSetting[]
+
+  @@index([platformRole])
+  @@map("users")
+}
+
+/// Tenant-owned: links a user to an organization with a role.
+model Membership {
+  id                      String           @id @default(uuid()) @db.Uuid
+  organizationId          String           @db.Uuid
+  userId                  String           @db.Uuid
+  role                    MembershipRole   @default(EMPLOYEE)
+  status                  MembershipStatus @default(ACTIVE)
+  /// The organization creator. Cannot be demoted or deactivated from inside the organization.
+  isOwner                 Boolean          @default(false)
+  /// { emailEnabled, inAppEnabled, mutedTypes: NotificationType[] }
+  notificationPreferences Json             @default("{}")
+  deactivatedAt           DateTime?        @db.Timestamptz(3)
+  createdAt               DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt               DateTime         @updatedAt @db.Timestamptz(3)
+
+  organization       Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  teamMembers        TeamMember[]
+  requestedTickets   Ticket[]           @relation("TicketRequester")
+  assignedTickets    Ticket[]           @relation("TicketAssignee")
+  resolvedTickets    Ticket[]           @relation("TicketResolver")
+  ticketComments     TicketComment[]
+  ticketAttachments  TicketAttachment[]
+  ticketActivities   TicketActivity[]
+  kbArticlesAuthored KbArticle[]        @relation("KbArticleAuthor")
+  kbArticlesUpdated  KbArticle[]        @relation("KbArticleUpdater")
+  conversations      Conversation[]
+  aiUsage            AiUsage[]
+  aiDecisions        TicketAiInsight[]
+  notifications      Notification[]
+
+  @@unique([organizationId, userId])
+  @@unique([id, organizationId]) // target for tenant-safe composite foreign keys
+  @@index([userId])
+  @@index([organizationId, status])
+  @@map("memberships")
+}
+
+// ─────────────────────────────────────────────
+// Auth
+// ─────────────────────────────────────────────
+
+/// A login session = one refresh-token family. Revoking it kills every token in the family.
+/// organizationId is null only for platform (SUPER_ADMIN) sessions without an organization.
+model Session {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @db.Uuid
+  organizationId String?   @db.Uuid
+  userAgent      String?   @db.VarChar(512)
+  ipAddress      String?   @db.VarChar(64)
+  lastUsedAt     DateTime  @default(now()) @db.Timestamptz(3)
+  expiresAt      DateTime  @db.Timestamptz(3)
+  revokedAt      DateTime? @db.Timestamptz(3)
+  revokedReason  String?   @db.VarChar(64)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization  Organization?  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  refreshTokens RefreshToken[]
+
+  @@index([userId, revokedAt])
+  @@index([organizationId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+/// Only an HMAC-SHA256 hash of the refresh token is stored. A token with usedAt set
+/// that is presented again signals theft -> the whole session (family) is revoked.
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  sessionId String    @db.Uuid
+  tokenHash String    @unique @db.Char(64)
+  expiresAt DateTime  @db.Timestamptz(3)
+  usedAt    DateTime? @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+/// Single-use, expiring tokens for email verification and password reset (hash only).
+model UserToken {
+  id        String        @id @default(uuid()) @db.Uuid
+  userId    String        @db.Uuid
+  type      UserTokenType
+  tokenHash String        @unique @db.Char(64)
+  expiresAt DateTime      @db.Timestamptz(3)
+  usedAt    DateTime?     @db.Timestamptz(3)
+  createdAt DateTime      @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@index([expiresAt])
+  @@map("user_tokens")
+}
+
+// ─────────────────────────────────────────────
+// Teams (team-based ticket access)
+// ─────────────────────────────────────────────
+
+model Team {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  name           String   @db.VarChar(80)
+  description    String?  @db.VarChar(500)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members      TeamMember[]
+  tickets      Ticket[]
+
+  @@unique([organizationId, name])
+  @@unique([id, organizationId])
+  @@map("teams")
+}
+
+/// Composite foreign keys guarantee at the database level that a team and a member
+/// always belong to the same organization as the row itself.
+model TeamMember {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  teamId         String   @db.Uuid
+  membershipId   String   @db.Uuid
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  team         Team         @relation(fields: [teamId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  membership   Membership   @relation(fields: [membershipId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@unique([teamId, membershipId])
+  @@index([organizationId, membershipId])
+  @@map("team_members")
+}
+
+// ─────────────────────────────────────────────
+// Invitations
+// ─────────────────────────────────────────────
+
+model Invitation {
+  id              String         @id @default(uuid()) @db.Uuid
+  organizationId  String         @db.Uuid
+  email           String         @db.VarChar(254)
+  role            MembershipRole
+  teamIds         String[]       @default([]) @db.Uuid
+  tokenHash       String         @unique @db.Char(64)
+  invitedByUserId String?        @db.Uuid
+  expiresAt       DateTime       @db.Timestamptz(3)
+  acceptedAt      DateTime?      @db.Timestamptz(3)
+  acceptedUserId  String?        @db.Uuid
+  revokedAt       DateTime?      @db.Timestamptz(3)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User?        @relation("InvitedBy", fields: [invitedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, email])
+  @@index([expiresAt])
+  @@map("invitations")
+}
+
+// ─────────────────────────────────────────────
+// Audit log (append-only)
+// ─────────────────────────────────────────────
+
+model AuditLog {
+  id             String   @id @default(uuid()) @db.Uuid
+  /// null for platform-level actions
+  organizationId String?  @db.Uuid
+  actorUserId    String?  @db.Uuid
+  action         String   @db.VarChar(80)
+  targetType     String?  @db.VarChar(40)
+  targetId       String?  @db.VarChar(64)
+  metadata       Json     @default("{}")
+  ipAddress      String?  @db.VarChar(64)
+  userAgent      String?  @db.VarChar(512)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actor        User?         @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@index([action])
+  @@map("audit_logs")
+}
+
+// ─────────────────────────────────────────────
+// Platform (global) configuration – SUPER_ADMIN only
+// ─────────────────────────────────────────────
+
+model PlatformSetting {
+  key         String   @id @db.VarChar(80)
+  value       Json
+  updatedById String?  @db.Uuid
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  updatedBy User? @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@map("platform_settings")
+}
+
+// ─────────────────────────────────────────────
+// Tickets
+// ─────────────────────────────────────────────
+
+enum TicketCategory {
+  HARDWARE
+  SOFTWARE
+  NETWORK
+  EMAIL
+  SECURITY
+  ACCESS_MANAGEMENT
+  OTHER
+}
+
+/// Declaration order matters: ORDER BY priority sorts LOW < MEDIUM < HIGH < CRITICAL.
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  PENDING
+  RESOLVED
+  CLOSED
+  REOPENED
+}
+
+enum TicketActivityType {
+  CREATED
+  UPDATED
+  ASSIGNED
+  UNASSIGNED
+  TEAM_CHANGED
+  ACCEPTED
+  STATUS_CHANGED
+  PRIORITY_CHANGED
+  CATEGORY_CHANGED
+  DUE_DATE_CHANGED
+  COMMENT_ADDED
+  INTERNAL_NOTE_ADDED
+  ATTACHMENT_ADDED
+  ATTACHMENT_REMOVED
+  RESOLVED
+  REOPENED
+  CLOSED
+  SLA_WARNING
+  SLA_BREACHED
+  ESCALATED
+}
+
+/// Composite foreign keys (x, organizationId) -> (id, organizationId) make cross-tenant
+/// links impossible at the database level. Memberships/teams are never hard-deleted while
+/// referenced (Restrict); team deletion detaches tickets first.
+model Ticket {
+  id                     String         @id @default(uuid()) @db.Uuid
+  organizationId         String         @db.Uuid
+  number                 Int
+  subject                String         @db.VarChar(200)
+  description            String         @db.Text
+  category               TicketCategory
+  priority               TicketPriority @default(MEDIUM)
+  status                 TicketStatus   @default(OPEN)
+  requesterMembershipId  String         @db.Uuid
+  assigneeMembershipId   String?        @db.Uuid
+  teamId                 String?        @db.Uuid
+  resolution             String?        @db.Text
+  resolvedAt             DateTime?      @db.Timestamptz(3)
+  resolvedByMembershipId String?        @db.Uuid
+  closedAt               DateTime?      @db.Timestamptz(3)
+  reopenCount            Int            @default(0)
+  /// SLA: first response target and resolution due date (dueAt).
+  firstResponseDueAt     DateTime       @db.Timestamptz(3)
+  firstResponseAt        DateTime?      @db.Timestamptz(3)
+  dueAt                  DateTime       @db.Timestamptz(3)
+  /// true when an admin set dueAt manually (priority changes then keep it).
+  dueAtOverridden        Boolean        @default(false)
+  /// Start of the current resolution clock (creation, or the last reopen).
+  slaStartedAt           DateTime       @default(now()) @db.Timestamptz(3)
+  /// Total time spent PENDING on the current clock; added to due dates.
+  slaPausedSeconds       Int            @default(0)
+  /// Set while status = PENDING (waiting on requester); SLA clocks are paused.
+  slaPausedAt            DateTime?      @db.Timestamptz(3)
+  lastActivityAt         DateTime       @default(now()) @db.Timestamptz(3)
+  /// Highest SLA escalation level reached (0 = none). Informational; never changes status/priority/assignee.
+  escalationLevel        Int            @default(0)
+  createdAt              DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime       @updatedAt @db.Timestamptz(3)
+
+  organization  Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  requester     Membership         @relation("TicketRequester", fields: [requesterMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  assignee      Membership?        @relation("TicketAssignee", fields: [assigneeMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  resolvedBy    Membership?        @relation("TicketResolver", fields: [resolvedByMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  team          Team?              @relation(fields: [teamId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  comments      TicketComment[]
+  attachments   TicketAttachment[]
+  activities    TicketActivity[]
+  conversations Conversation[]
+  aiInsights    TicketAiInsight[]
+  embedding     TicketEmbedding?
+  notifications Notification[]
+  slaEvents     SlaEvent[]
+
+  @@unique([organizationId, number])
+  @@unique([id, organizationId])
+  @@index([organizationId, status])
+  @@index([organizationId, priority])
+  @@index([organizationId, category])
+  @@index([organizationId, requesterMembershipId])
+  @@index([organizationId, assigneeMembershipId])
+  @@index([organizationId, teamId])
+  @@index([organizationId, createdAt])
+  @@index([organizationId, dueAt])
+  @@index([organizationId, resolvedAt])
+  @@index([organizationId, assigneeMembershipId, status])
+  @@index([status, dueAt])
+  @@map("tickets")
+}
+
+model TicketComment {
+  id                 String   @id @default(uuid()) @db.Uuid
+  organizationId     String   @db.Uuid
+  ticketId           String   @db.Uuid
+  authorMembershipId String   @db.Uuid
+  body               String   @db.Text
+  /// Internal notes are visible to support staff only.
+  isInternal         Boolean  @default(false)
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket             @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  author       Membership         @relation(fields: [authorMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  attachments  TicketAttachment[]
+
+  @@unique([id, organizationId])
+  @@index([ticketId, createdAt])
+  @@map("ticket_comments")
+}
+
+/// File bytes live in private storage under a random storageKey; the original name is display-only.
+model TicketAttachment {
+  id                     String    @id @default(uuid()) @db.Uuid
+  organizationId         String    @db.Uuid
+  ticketId               String    @db.Uuid
+  commentId              String?   @db.Uuid
+  uploadedByMembershipId String    @db.Uuid
+  fileName               String    @db.VarChar(255)
+  storageKey             String    @unique @db.VarChar(255)
+  mimeType               String    @db.VarChar(127)
+  sizeBytes              Int
+  sha256                 String    @db.Char(64)
+  isInternal             Boolean   @default(false)
+  deletedAt              DateTime? @db.Timestamptz(3)
+  createdAt              DateTime  @default(now()) @db.Timestamptz(3)
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket         @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  comment      TicketComment? @relation(fields: [commentId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  uploadedBy   Membership     @relation(fields: [uploadedByMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_attachments")
+}
+
+/// Append-only ticket history.
+model TicketActivity {
+  id                      String             @id @default(uuid()) @db.Uuid
+  organizationId          String             @db.Uuid
+  ticketId                String             @db.Uuid
+  /// null = system (e.g. auto-close job)
+  actorMembershipId       String?            @db.Uuid
+  type                    TicketActivityType
+  fromValue               String?            @db.VarChar(120)
+  toValue                 String?            @db.VarChar(120)
+  metadata                Json               @default("{}")
+  /// Staff-only entries (internal notes, internal attachments) are hidden from requesters.
+  isInternal              Boolean            @default(false)
+  /// Transactional outbox: null until the notification dispatcher has processed this entry.
+  notificationProcessedAt DateTime?          @db.Timestamptz(3)
+  createdAt               DateTime           @default(now()) @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  actor        Membership?  @relation(fields: [actorMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+
+  @@index([ticketId, createdAt])
+  @@index([notificationProcessedAt, createdAt])
+  @@map("ticket_activities")
+}
+
+// ─────────────────────────────────────────────
+// Knowledge base + RAG
+// ─────────────────────────────────────────────
+
+enum KbArticleStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+/// Who may read an article (and retrieve it through the chatbot).
+enum KbAudience {
+  ALL /// every member, including employees
+  STAFF /// IT support agents and admins only
+}
+
+enum KbSourceType {
+  ARTICLE /// written in the editor
+  DOCUMENT /// uploaded PDF / text file
+}
+
+enum KbIndexStatus {
+  NOT_INDEXED
+  PENDING
+  PROCESSING
+  INDEXED
+  FAILED
+}
+
+model KbCategory {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  name           String   @db.VarChar(80)
+  description    String?  @db.VarChar(500)
+  sortOrder      Int      @default(0)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  articles     KbArticle[]
+
+  @@unique([organizationId, name])
+  @@unique([id, organizationId])
+  @@map("kb_categories")
+}
+
+model KbArticle {
+  id                    String          @id @default(uuid()) @db.Uuid
+  organizationId        String          @db.Uuid
+  categoryId            String?         @db.Uuid
+  title                 String          @db.VarChar(200)
+  /// Plain text / markdown. For uploaded documents this holds the extracted text.
+  content               String          @default("") @db.Text
+  summary               String?         @db.VarChar(500)
+  status                KbArticleStatus @default(DRAFT)
+  audience              KbAudience      @default(ALL)
+  sourceType            KbSourceType    @default(ARTICLE)
+  version               Int             @default(1)
+  authorMembershipId    String          @db.Uuid
+  updatedByMembershipId String?         @db.Uuid
+  publishedAt           DateTime?       @db.Timestamptz(3)
+  archivedAt            DateTime?       @db.Timestamptz(3)
+
+  // Uploaded source document (sourceType = DOCUMENT); bytes live in private storage.
+  fileName       String? @db.VarChar(255)
+  fileMimeType   String? @db.VarChar(127)
+  fileSizeBytes  Int?
+  fileStorageKey String? @unique @db.VarChar(255)
+  /// Duplicate detection: the same file cannot be uploaded twice in one organization.
+  fileSha256     String? @db.Char(64)
+
+  // Indexing (RAG) state
+  indexStatus        KbIndexStatus @default(NOT_INDEXED)
+  indexError         String?       @db.VarChar(500)
+  indexAttempts      Int           @default(0)
+  indexedAt          DateTime?     @db.Timestamptz(3)
+  /// Hash of the indexed text + model; unchanged content is not re-embedded.
+  indexedContentHash String?       @db.Char(64)
+  embeddingModel     String?       @db.VarChar(80)
+  chunkCount         Int           @default(0)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  category     KbCategory?  @relation(fields: [categoryId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  author       Membership   @relation("KbArticleAuthor", fields: [authorMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  updatedBy    Membership?  @relation("KbArticleUpdater", fields: [updatedByMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  chunks       KbChunk[]
+
+  @@unique([id, organizationId])
+  @@unique([organizationId, fileSha256])
+  @@index([organizationId, status, audience])
+  @@index([organizationId, categoryId])
+  @@index([organizationId, indexStatus])
+  @@map("kb_articles")
+}
+
+/// Retrieval unit. The embedding column (pgvector, 768 dims, cosine) is written and
+/// queried with raw SQL that ALWAYS filters by organizationId.
+model KbChunk {
+  id             String                      @id @default(uuid()) @db.Uuid
+  organizationId String                      @db.Uuid
+  articleId      String                      @db.Uuid
+  chunkIndex     Int
+  content        String                      @db.Text
+  tokenCount     Int
+  embedding      Unsupported("vector(768)")?
+  createdAt      DateTime                    @default(now()) @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  article      KbArticle    @relation(fields: [articleId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@unique([articleId, chunkIndex])
+  @@index([organizationId])
+  @@map("kb_chunks")
+}
+
+// ─────────────────────────────────────────────
+// AI support chatbot
+// ─────────────────────────────────────────────
+
+enum ConversationStatus {
+  ACTIVE
+  RESOLVED /// the user confirmed the assistant solved it
+  ESCALATED /// a ticket was created from the conversation
+  CLOSED
+}
+
+enum ConversationRole {
+  USER
+  ASSISTANT
+}
+
+/// Private to its owner (membershipId). No other user – including admins – can read it via the API.
+model Conversation {
+  id             String             @id @default(uuid()) @db.Uuid
+  organizationId String             @db.Uuid
+  membershipId   String             @db.Uuid
+  title          String             @default("New conversation") @db.VarChar(120)
+  status         ConversationStatus @default(ACTIVE)
+  ticketId       String?            @db.Uuid
+  lastMessageAt  DateTime           @default(now()) @db.Timestamptz(3)
+  createdAt      DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime           @updatedAt @db.Timestamptz(3)
+
+  organization Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  membership   Membership            @relation(fields: [membershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  ticket       Ticket?               @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  messages     ConversationMessage[]
+
+  @@unique([id, organizationId])
+  @@index([organizationId, membershipId, lastMessageAt])
+  @@map("conversations")
+}
+
+model ConversationMessage {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @db.Uuid
+  conversationId String           @db.Uuid
+  role           ConversationRole
+  content        String           @db.Text
+  /// [{ articleId, title, chunkId }] – only ids that were actually retrieved for this turn
+  citations      Json             @default("[]")
+  /// needsMoreInfo, followUpQuestion, suggestTicket, ticketDraft, grounded, provider, model, degraded ...
+  metadata       Json             @default("{}")
+  /// User feedback on assistant answers: true = helpful
+  helpful        Boolean?
+  feedbackAt     DateTime?        @db.Timestamptz(3)
+  createdAt      DateTime         @default(now()) @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("conversation_messages")
+}
+
+/// One row per AI provider call (chat completion or embedding batch).
+model AiUsage {
+  id               String   @id @default(uuid()) @db.Uuid
+  organizationId   String   @db.Uuid
+  membershipId     String?  @db.Uuid
+  operation        String   @db.VarChar(40) /// chat | embed_document | embed_query
+  provider         String   @db.VarChar(20)
+  model            String   @db.VarChar(80)
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  totalTokens      Int      @default(0)
+  latencyMs        Int
+  success          Boolean
+  errorCode        String?  @db.VarChar(60)
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  membership   Membership?  @relation(fields: [membershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, operation])
+  @@map("ai_usage")
+}
+
+// ─────────────────────────────────────────────
+// AI ticket intelligence (suggestions are stored apart from ticket data)
+// ─────────────────────────────────────────────
+
+enum TicketAiInsightKind {
+  CLASSIFICATION
+  PRIORITY
+  SUMMARY
+  RESOLUTION
+}
+
+enum TicketAiDecision {
+  PENDING
+  ACCEPTED
+  OVERRIDDEN
+  DISMISSED
+}
+
+/// Latest AI output per ticket and kind. Never applied to the ticket automatically:
+/// a human decision (accept / override) runs the normal, permission-checked ticket workflow.
+model TicketAiInsight {
+  id                    String              @id @default(uuid()) @db.Uuid
+  organizationId        String              @db.Uuid
+  ticketId              String              @db.Uuid
+  kind                  TicketAiInsightKind
+  /// Validated (Zod) and post-processed model output.
+  result                Json
+  /// sha256 of the inputs the result was generated from; a mismatch means "stale".
+  sourceFingerprint     String              @db.Char(64)
+  promptVersion         Int
+  provider              String              @db.VarChar(20)
+  model                 String              @db.VarChar(80)
+  decision              TicketAiDecision    @default(PENDING)
+  /// The value a human applied (accepted suggestion or override), e.g. "NETWORK" / "HIGH" / "reply_sent".
+  appliedValue          String?             @db.VarChar(40)
+  decidedByMembershipId String?             @db.Uuid
+  decidedAt             DateTime?           @db.Timestamptz(3)
+  createdAt             DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime            @updatedAt @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  decidedBy    Membership?  @relation(fields: [decidedByMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+
+  @@unique([ticketId, kind])
+  @@index([organizationId, kind, decision])
+  @@map("ticket_ai_insights")
+}
+
+/// Embedding of a RESOLVED ticket (subject + description + resolution) for "similar resolved tickets".
+model TicketEmbedding {
+  ticketId       String                      @id @db.Uuid
+  organizationId String                      @db.Uuid
+  embedding      Unsupported("vector(768)")?
+  embeddingModel String                      @db.VarChar(80)
+  contentHash    String                      @db.Char(64)
+  createdAt      DateTime                    @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime                    @updatedAt @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@unique([ticketId, organizationId])
+  @@index([organizationId])
+  @@map("ticket_embeddings")
+}
+
+// ─────────────────────────────────────────────
+// Notifications & SLA tracking
+// ─────────────────────────────────────────────
+
+enum NotificationType {
+  TICKET_CREATED
+  TICKET_ASSIGNED
+  TICKET_STATUS_CHANGED
+  TICKET_COMMENTED
+  TICKET_RESOLVED
+  TICKET_REOPENED
+  SLA_APPROACHING
+  SLA_BREACHED
+  TICKET_ESCALATED
+  REMINDER
+}
+
+enum EmailDeliveryStatus {
+  NOT_REQUIRED
+  PENDING
+  SENT
+  FAILED
+  SKIPPED
+}
+
+/// In-app notification (+ email delivery state). (recipient, dedupeKey) is unique, so retried
+/// jobs and duplicate events can never notify the same person twice about the same thing.
+model Notification {
+  id                    String              @id @default(uuid()) @db.Uuid
+  organizationId        String              @db.Uuid
+  recipientMembershipId String              @db.Uuid
+  type                  NotificationType
+  title                 String              @db.VarChar(200)
+  body                  String              @db.VarChar(1000)
+  ticketId              String?             @db.Uuid
+  data                  Json                @default("{}")
+  dedupeKey             String              @db.VarChar(200)
+  readAt                DateTime?           @db.Timestamptz(3)
+  emailStatus           EmailDeliveryStatus @default(NOT_REQUIRED)
+  emailAttempts         Int                 @default(0)
+  emailError            String?             @db.VarChar(300)
+  emailSentAt           DateTime?           @db.Timestamptz(3)
+  createdAt             DateTime            @default(now()) @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  recipient    Membership   @relation(fields: [recipientMembershipId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  ticket       Ticket?      @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@unique([recipientMembershipId, dedupeKey])
+  @@index([organizationId, recipientMembershipId, readAt, createdAt])
+  @@index([emailStatus, createdAt])
+  @@map("notifications")
+}
+
+enum SlaEventKind {
+  FIRST_RESPONSE_WARNING
+  FIRST_RESPONSE_BREACHED
+  RESOLUTION_WARNING
+  RESOLUTION_BREACHED
+  ESCALATED
+}
+
+/// SLA breach tracking. Unique per (ticket, kind, due date, level): the monitor is idempotent,
+/// and a changed due date (priority change, pause) produces new events.
+model SlaEvent {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  ticketId       String       @db.Uuid
+  kind           SlaEventKind
+  dueAt          DateTime     @db.Timestamptz(3)
+  level          Int          @default(0)
+  occurredAt     DateTime     @default(now()) @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@unique([ticketId, kind, dueAt, level])
+  @@index([organizationId, kind, occurredAt])
+  @@map("sla_events")
+}
